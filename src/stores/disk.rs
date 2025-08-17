@@ -1,7 +1,8 @@
 use crate::IOCached;
+use async_trait::async_trait;
 use directories::BaseDirs;
-use serde::de::DeserializeOwned;
 use serde::Serialize;
+use serde::de::DeserializeOwned;
 use sled::Db;
 use std::marker::PhantomData;
 use std::path::Path;
@@ -349,6 +350,12 @@ where
         result
     }
 
+    fn cache_set_refresh(&mut self, refresh: bool) -> bool {
+        let old = self.refresh;
+        self.refresh = refresh;
+        old
+    }
+
     fn cache_lifespan(&self) -> Option<Duration> {
         self.ttl
     }
@@ -359,9 +366,143 @@ where
         old
     }
 
+    fn cache_unset_lifespan(&mut self) -> Option<Duration> {
+        self.ttl.take()
+    }
+}
+
+#[cfg(feature = "async")]
+#[cfg_attr(docsrs, doc(cfg(feature = "async")))]
+#[async_trait]
+impl<K, V> crate::IOCachedAsync<K, V> for DiskCache<K, V>
+where
+    K: ToString + Sync + Send,
+    V: Serialize + DeserializeOwned + Sync + Send,
+{
+    type Error = DiskCacheError;
+
+    async fn cache_get(&self, key: &K) -> Result<Option<V>, Self::Error> {
+        let key = key.to_string();
+        let ttl = self.ttl;
+        let refresh = self.refresh;
+        let mut cache_updated = false;
+        let update = |old: Option<&[u8]>| -> Option<Vec<u8>> {
+            let old = old?;
+            if ttl.is_none() {
+                return Some(old.to_vec());
+            }
+            let ttl = ttl.unwrap();
+            let mut cached = match rmp_serde::from_slice::<CachedDiskValue<V>>(old) {
+                Ok(cached) => cached,
+                Err(_) => {
+                    // unable to deserialize, treat it as not existing
+                    return None;
+                }
+            };
+            if SystemTime::now()
+                .duration_since(cached.created_at)
+                .unwrap_or(Duration::from_secs(0))
+                < ttl
+            {
+                if refresh {
+                    cached.refresh_created_at();
+                    cache_updated = true;
+                }
+                let cache_val =
+                    rmp_serde::to_vec(&cached).expect("error serializing cached disk value");
+                Some(cache_val)
+            } else {
+                None
+            }
+        };
+
+        let result = if let Some(data) = self.connection.update_and_fetch(key, update)? {
+            let cached = rmp_serde::from_slice::<CachedDiskValue<V>>(&data)?;
+            Ok(Some(cached.value))
+        } else {
+            Ok(None)
+        };
+
+        if cache_updated && self.sync_to_disk_on_cache_change {
+            self.connection.flush_async().await?;
+        }
+
+        result
+    }
+
+    async fn cache_set(&self, key: K, value: V) -> Result<Option<V>, DiskCacheError> {
+        let key = key.to_string();
+        let value = rmp_serde::to_vec(&CachedDiskValue::new(value))?;
+
+        let result = if let Some(data) = self.connection.insert(key, value)? {
+            let cached = rmp_serde::from_slice::<CachedDiskValue<V>>(&data)?;
+
+            if let Some(ttl) = self.ttl {
+                if SystemTime::now()
+                    .duration_since(cached.created_at)
+                    .unwrap_or(Duration::from_secs(0))
+                    < ttl
+                {
+                    Ok(Some(cached.value))
+                } else {
+                    Ok(None)
+                }
+            } else {
+                Ok(Some(cached.value))
+            }
+        } else {
+            Ok(None)
+        };
+
+        if self.sync_to_disk_on_cache_change {
+            self.connection.flush_async().await?;
+        }
+
+        result
+    }
+
+    async fn cache_remove(&self, key: &K) -> Result<Option<V>, DiskCacheError> {
+        let key = key.to_string();
+        let result = if let Some(data) = self.connection.remove(key)? {
+            let cached = rmp_serde::from_slice::<CachedDiskValue<V>>(&data)?;
+
+            if let Some(ttl) = self.ttl {
+                if SystemTime::now()
+                    .duration_since(cached.created_at)
+                    .unwrap_or(Duration::from_secs(0))
+                    < ttl
+                {
+                    Ok(Some(cached.value))
+                } else {
+                    Ok(None)
+                }
+            } else {
+                Ok(Some(cached.value))
+            }
+        } else {
+            Ok(None)
+        };
+
+        if self.sync_to_disk_on_cache_change {
+            self.connection.flush_async().await?;
+        }
+
+        result
+    }
+
     fn cache_set_refresh(&mut self, refresh: bool) -> bool {
         let old = self.refresh;
         self.refresh = refresh;
+        old
+    }
+
+    fn cache_lifespan(&self) -> Option<Duration> {
+        self.ttl
+    }
+
+    fn cache_set_lifespan(&mut self, ttl: Duration) -> Option<Duration> {
+        let old = self.ttl;
+        self.ttl = Some(ttl);
         old
     }
 
@@ -374,9 +515,8 @@ where
 #[allow(non_snake_case)]
 mod test_DiskCache {
     use googletest::{
-        assert_that,
+        GoogleTestSupport as _, assert_that,
         matchers::{anything, eq, none, ok, some},
-        GoogleTestSupport as _,
     };
     use std::thread::sleep;
     use std::time::Duration;
@@ -495,7 +635,7 @@ mod test_DiskCache {
 
     #[googletest::test]
     fn set_lifespan_to_a_different_lifespan_is_respected() {
-        // COPY PASTE of [values_expire_when_lifespan_elapses_returning_none]
+        // COPY AND PASTE of [values_expire_when_lifespan_elapses_returning_none]
         let tmp_dir = temp_dir!();
         let mut cache: DiskCache<u32, u32> = DiskCache::new("test-cache")
             .set_disk_directory(tmp_dir.path())
@@ -625,7 +765,7 @@ mod test_DiskCache {
     #[googletest::test]
     // TODO: Consider removing this test, as it's not really testing anything.
     // If we want to check that setting a different disk directory to the default doesn't change anything,
-    // we should design the tests to run all the same tests but paramaterized with different conditions.
+    // we should design the tests to run all the same tests but parameterized with different conditions.
     fn does_not_break_when_constructed_using_default_disk_directory() {
         let cache: DiskCache<u32, u32> =
             DiskCache::new(&format!("{}:disk-cache-test-default-dir", now_millis()))
@@ -651,7 +791,7 @@ mod test_DiskCache {
         );
 
         // remove the cache dir to clean up the test as we're not using a temp dir
-        std::fs::remove_dir_all(cache.disk_path).expect("error in clean up removeing the cache dir")
+        std::fs::remove_dir_all(cache.disk_path).expect("error in clean up removing the cache dir")
     }
 
     mod set_sync_to_disk_on_cache_change {
@@ -713,10 +853,10 @@ mod test_DiskCache {
                         },
                         |recovered_cache| {
                             assert_that!(
-                                    recovered_cache.cache_get(&TEST_KEY),
-                                    ok(none()),
-                                    "set_sync_to_disk_on_cache_change is false, and there is no auto-flushing, so the cache should not have persisted"
-                                );
+                                recovered_cache.cache_get(&TEST_KEY),
+                                ok(none()),
+                                "set_sync_to_disk_on_cache_change is false, and there is no auto-flushing, so the cache should not have persisted"
+                            );
                         },
                     )
                 }
@@ -740,10 +880,10 @@ mod test_DiskCache {
                         },
                         |recovered_cache| {
                             assert_that!(
-                                    recovered_cache.cache_get(&TEST_KEY),
-                                    ok(some(eq(TEST_VAL))),
-                                    "set_sync_to_disk_on_cache_change is false, and there is no auto-flushing, so the cache_remove should not have persisted"
-                                );
+                                recovered_cache.cache_get(&TEST_KEY),
+                                ok(some(eq(TEST_VAL))),
+                                "set_sync_to_disk_on_cache_change is false, and there is no auto-flushing, so the cache_remove should not have persisted"
+                            );
                         },
                     )
                 }
